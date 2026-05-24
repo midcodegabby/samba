@@ -3,14 +3,23 @@ services:
     image: dockurr/samba
     container_name: samba
     environment:
-      NAME: "Data"
-      USER: "samba"
-      PASS: "secret"
-      RW: true      # Optional, default true
-      UID: 1000    # Optional, default 1000
-      GID: 1000    # Optional, default 1000
+      NAME: "projectshare"
+      USER: ${SMB_USER}
+      PASS: ${SMB_PASS}
+      RW: true        # Optional, default true
+      UID: ${SMB_UID} # Optional, default 1000
+      GID: ${SMB_GID} # Optional, default 1000
+    # Fedora-specific, to play nice with firewall
+    network_mode: host
     ports:
       - 445:445
     volumes:
-      - ./samba:/storage
+      - /srv/samba:/storage
+      - ./smb.conf:/etc/samba/smb.conf
     restart: always
+
+    healthcheck:
+      test: ["CMD", "smbclient", "-L", "\\\\localhost", "-U", "${SMB_USER}%${SMB_PASS}", "-m", "SMB3"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
