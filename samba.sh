@@ -4,6 +4,30 @@ set -Eeuo pipefail
 : "${FORCE:="Y"}"    # Add force user and force group settings to config
 : "${CLEAR:="Y"}"    # Overwrite passwords for existing users during startup
 
+set_password() {
+    local cfg="$1"
+    local username="$2"
+    local password="$3"
+    local add="${4:-}"
+
+    if [ "$add" = "add" ]; then
+        printf '%s\n%s\n' "$password" "$password" | smbpasswd -a -c "$cfg" -s "$username" || return 1
+    else
+        printf '%s\n%s\n' "$password" "$password" | smbpasswd -c "$cfg" -s "$username" || return 1
+    fi
+
+    return 0
+}
+
+user_exists() {
+    local cfg="$1"
+    local username="$2"
+    local pdb_output
+
+    pdb_output=$(pdbedit -s "$cfg" -L)
+    printf '%s\n' "$pdb_output" | cut -d: -f1 | grep -Fxq "$username"
+}
+
 # This function checks for the existence of a specified Samba user and group. If the user does not exist, 
 # it creates a new user with the provided username, user ID (UID), group name, group ID (GID), and password. 
 # If the user already exists, it updates the user's UID and group association as necessary, 
@@ -58,20 +82,55 @@ add_user() {
     usermod -a -G "$groups" "$username" > /dev/null || { echo "Failed to update group for user $username"; return 1; }
 
     # Check if the user is a samba user
-    local pdb_output
-    pdb_output=$(pdbedit -s "$cfg" -L)  #Do not combine the two commands into one, as this could lead to issues with the execution order and proper passing of variables. 
-    if echo "$pdb_output" | grep -q "^$username:"; then
-        # skip samba password update if password is * or !
-        if [[ "$password" != "*" && "$password" != "!" && "$CLEAR" == [Yy1]* ]]; then
+    if user_exists "$cfg" "$username"; then
+        # skip samba password update if password is empty, * or !
+        if [[ -n "$password" && "$password" != "*" && "$password" != "!" && "$CLEAR" == [Yy1]* ]]; then
             # If the user is a samba user, update its password in case it changed
-            echo -e "$password\n$password" | smbpasswd -c "$cfg" -s "$username" > /dev/null || { echo "Failed to update Samba password for $username"; return 1; }
+            set_password "$cfg" "$username" "$password" > /dev/null || { echo "Failed to update Samba password for $username"; return 1; }
         fi
     else
-        # If the user is not a samba user, create it and set a password
-        echo -e "$password\n$password" | smbpasswd -a -c "$cfg" -s "$username" > /dev/null || { echo "Failed to add Samba user $username"; return 1; }
-        [[ "$username" != "$USER" ]] && echo "User $username has been added to Samba and password set."
+        if [[ -z "$password" ]]; then
+            # If no password is provided, add the user with a disabled password (guest/no-login)
+            smbpasswd -a -n -c "$cfg" -s "$username" > /dev/null || { echo "Failed to add Samba user $username"; return 1; }
+            smbpasswd -d -c "$cfg" -s "$username" > /dev/null || { echo "Failed to disable Samba user $username"; return 1; }
+            [[ "$username" != "$USER" ]] && echo "User $username has been added to Samba with no password (guest account)."
+        else
+            # If the user is not a samba user, create it and set a password
+            set_password "$cfg" "$username" "$password" add > /dev/null || { echo "Failed to add Samba user $username"; return 1; }
+            [[ "$username" != "$USER" ]] && echo "User $username has been added to Samba and password set."
+        fi
     fi
     
+    return 0
+}
+
+escape() {
+    printf '%s' "$1" | sed 's/[\/&\\]/\\&/g'
+}
+
+resolve_id() {
+    local value="$1"
+    local format="$2"
+    local fallback="$3"
+    local detected
+
+    if [[ "${value,,}" != "auto" ]]; then
+        if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+            echo "Invalid ID value: $value" >&2
+            return 1
+        fi
+
+        printf '%s\n' "$value"
+        return 0
+    fi
+
+    detected=$(stat -c "$format" "$share" 2>/dev/null || :)
+
+    if [[ ! "$detected" =~ ^[0-9]+$ || "$detected" == "0" ]]; then
+        detected="$fallback"
+    fi
+
+    printf '%s\n' "$detected"
     return 0
 }
 
@@ -82,10 +141,13 @@ mkdir -p /var/lib/samba/bind-dns || :
 
 # Set variables for group and share directory
 group="smb"
-share="/storage"
+share="/shared"
 secret="/run/secrets/pass"
 config="/etc/samba/smb.conf"
 users="/etc/samba/users.conf"
+
+# Support legacy /storage mounts
+[ -d /storage ] && share="/storage"
 
 # Check if the secret file exists and if its size is greater than zero
 if [ -s "$secret" ]; then
@@ -107,12 +169,13 @@ fi
 # Create shared directory
 mkdir -p "$share" || { echo "Failed to create directory $share"; exit 1; }
 
+# Resolve the Samba user and group IDs from the share when set to auto
+user_uid=$(resolve_id "${UID:-auto}" '%u' 1000) || exit 1
+user_gid=$(resolve_id "${GID:-auto}" '%g' 1000) || exit 1
+
 # Set permissions for share directory if new (empty), leave untouched if otherwise
 if [ -z "$(ls -A "$share")" ]; then
     chmod 0770 "$share" || echo "Failed to set permissions for directory $share"
-    if [ ! -s "$users" ]; then
-      chown "$USER:$group" "$share" || echo "Failed to set ownership for directory $share"
-    fi
 fi
 
 # Check if an external config file was supplied
@@ -134,10 +197,12 @@ else
     # Generate a config file from template
     rm -f "$config"
     cp "$template" "$config"
+    sed -i "s|path = /shared|path = $share|" "$config"
 
     # Set custom display name if provided
-    if [ -n "$NAME" ] && [[ "${NAME,,}" != "data" ]]; then
-        sed -i "s/\[Data\]/\[$NAME\]/" "$config"    
+    if [ -n "$NAME" ] && [[ "${NAME,,}" != "shared" ]]; then
+        name_escaped="$(escape "$NAME")"
+        sed -i "s/\[Shared\]/\[$name_escaped\]/" "$config"
     fi
 
     # Verify if the RW variable is equal to false (indicating read-only mode) 
@@ -158,7 +223,7 @@ fi
 # Check if multi-user mode is enabled
 if [ ! -s "$users" ]; then
 
-    add_user "$config" "$USER" "$UID" "$group" "$GID" "$PASS" "$share" || { echo "Failed to add user $USER"; exit 1; }
+    add_user "$config" "$USER" "$user_uid" "$group" "$user_gid" "$PASS" "$share" || { echo "Failed to add user $USER"; exit 1; }
 
 else
 
@@ -167,11 +232,16 @@ else
         # Skip lines that are comments or empty
         [[ "$line" =~ ^#.*$ || -z "$line" ]] && continue
 
+        if [ "$(awk -F: '{print NF}' <<< "$line")" -gt 6 ]; then
+            echo "Skipping line with unsupported ':' in password/home field: $line"
+            continue
+        fi
+
         # Split each line by colon and assign to variables
         IFS=':' read -r username uid groupname gid password homedir <<< "$line"
 
         # Check if all required fields are present
-        if [[ -z "$username" || -z "$uid" || -z "$groupname" || -z "$gid" || -z "$password" ]]; then
+        if [[ -z "$username" || -z "$uid" || -z "$groupname" || -z "$gid" ]]; then
             echo "Skipping incomplete line: $line"
             continue
         fi
@@ -184,6 +254,11 @@ else
 
     done < <(tr -d '\r' < "$users")
 
+fi
+
+# Set permissions for share directory if new (empty), leave untouched if otherwise
+if [ -z "$(ls -A "$share")" ] && [ ! -s "$users" ]; then
+    chown "$USER:$group" "$share" || echo "Failed to set ownership for directory $share"
 fi
 
 # Store configuration location for Healthcheck

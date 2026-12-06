@@ -14,10 +14,9 @@ services:
     ports:
       - 445:445
     volumes:
-      - /srv/samba:/storage
+      - /srv/samba:/shared
       - ./smb.conf:/etc/samba/smb.conf
     restart: always
-
     healthcheck:
       test: ["CMD", "smbclient", "-L", "\\\\localhost", "-U", "${SMB_USER}%${SMB_PASS}", "-m", "SMB3"]
       interval: 60s
