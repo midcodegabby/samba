@@ -11,8 +11,8 @@ services:
       GID: ${SMB_GID} # Optional, default 1000
     # Fedora-specific, to play nice with firewall
     network_mode: host
-    ports:
-      - 445:445
+    #ports:
+    #  - 445:445
     volumes:
       - /srv/samba:/shared
       - ./smb.conf:/etc/samba/smb.conf
